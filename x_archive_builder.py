@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Build a searchable local X/Twitter bookmark archive from exported JSON."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+import os
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+IMAGE_EXTENSIONS = {
+    "jpg": ".jpg",
+    "jpeg": ".jpg",
+    "png": ".png",
+    "webp": ".webp",
+    "gif": ".gif",
+}
+
+
+@dataclass(frozen=True)
+class LocalMedia:
+    kind: str
+    original_url: str
+    local_path: str | None
+    local_name: str | None
+    missing: bool
+
+
+def slug(value: str, fallback: str = "record") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-")
+    return cleaned[:90] or fallback
+
+
+def media_key_from_url(url: str) -> str | None:
+    parsed = urlparse(url)
+    filename = Path(parsed.path).name
+    if not filename:
+        return None
+    return filename
+
+
+def image_media_candidates(url: str) -> list[str]:
+    parsed = urlparse(url)
+    key = Path(parsed.path).name
+    candidates = [key] if key else []
+
+    query_parts = dict(
+        part.split("=", 1) for part in parsed.query.split("&") if "=" in part
+    )
+    fmt = query_parts.get("format", "").lower()
+    if key and fmt in IMAGE_EXTENSIONS:
+        candidates.append(f"{key}{IMAGE_EXTENSIONS[fmt]}")
+    return candidates
+
+
+def video_media_candidates(url: str) -> list[str]:
+    key = media_key_from_url(url)
+    return [key] if key else []
+
+
+def resolve_media(media: dict, media_dir: Path, from_dir: Path) -> LocalMedia:
+    kind = str(media.get("type") or "unknown")
+    original = str(media.get("original") or media.get("thumbnail") or media.get("url") or "")
+    candidates = video_media_candidates(original) if kind == "video" else image_media_candidates(original)
+
+    for candidate in candidates:
+        media_path = media_dir / candidate
+        if candidate and media_path.exists():
+            return LocalMedia(
+                kind=kind,
+                original_url=original,
+                local_path=os.path.relpath(media_path, from_dir),
+                local_name=candidate,
+                missing=False,
+            )
+
+    return LocalMedia(
+        kind=kind,
+        original_url=original,
+        local_path=None,
+        local_name=candidates[0] if candidates else None,
+        missing=True,
+    )
+
+
+def format_count(value: object) -> str:
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return "0"
+
+
+def text_to_html(value: str) -> str:
+    escaped = html.escape(value or "")
+    url_re = re.compile(r"(https?://[^\s<]+)")
+    linked = url_re.sub(r'<a href="\1">\1</a>', escaped)
+    return linked.replace("\n", "<br>")
+
+
+def record_filename(record: dict) -> str:
+    tweet_id = str(record.get("id") or "unknown")
+    screen_name = str(record.get("screen_name") or "unknown")
+    return f"{tweet_id}-{slug(screen_name)}.html"
+
+
+def build_record_page(record: dict, media_items: list[LocalMedia], rel_to_root: str) -> str:
+    title = f"{record.get('name') or record.get('screen_name') or 'Tweet'} - {record.get('id')}"
+    screen_name = html.escape(str(record.get("screen_name") or ""))
+    profile_name = html.escape(str(record.get("name") or ""))
+    created_at = html.escape(str(record.get("created_at") or ""))
+    tweet_url = html.escape(str(record.get("url") or ""))
+    full_text = text_to_html(str(record.get("full_text") or ""))
+
+    media_html = []
+    for item in media_items:
+        if item.local_path and item.kind == "video":
+            media_html.append(
+                f'<figure class="media-item"><video controls preload="metadata" src="{html.escape(item.local_path)}"></video>'
+                f'<figcaption>{html.escape(item.local_name or "")}</figcaption></figure>'
+            )
+        elif item.local_path:
+            media_html.append(
+                f'<figure class="media-item"><a href="{html.escape(item.local_path)}">'
+                f'<img src="{html.escape(item.local_path)}" alt=""></a>'
+                f'<figcaption>{html.escape(item.local_name or "")}</figcaption></figure>'
+            )
+        else:
+            media_html.append(
+                f'<div class="missing-media">Missing {html.escape(item.kind)}: '
+                f'{html.escape(item.original_url)}</div>'
+            )
+
+    metrics = [
+        ("Favorites", "favorite_count"),
+        ("Retweets", "retweet_count"),
+        ("Bookmarks", "bookmark_count"),
+        ("Quotes", "quote_count"),
+        ("Replies", "reply_count"),
+        ("Views", "views_count"),
+    ]
+    metric_html = "\n".join(
+        f'<span><strong>{format_count(record.get(key))}</strong>{label}</span>'
+        for label, key in metrics
+    )
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(title)}</title>
+  <link rel="stylesheet" href="{rel_to_root}/assets/archive.css">
+</head>
+<body>
+  <header class="record-top">
+    <a href="{rel_to_root}/index.html">Back to index</a>
+    <a href="{tweet_url}">Open original</a>
+  </header>
+  <main class="record-page">
+    <article class="tweet-card">
+      <section class="tweet-head">
+        <div class="avatar">{html.escape((profile_name or screen_name or '?')[:1])}</div>
+        <div>
+          <h1>{profile_name}</h1>
+          <p>@{screen_name} · {created_at}</p>
+        </div>
+      </section>
+      <section class="tweet-text">{full_text}</section>
+      <section class="media-grid">{''.join(media_html)}</section>
+      <section class="metrics">{metric_html}</section>
+      <section class="details">
+        <p><strong>Tweet ID:</strong> {html.escape(str(record.get("id") or ""))}</p>
+        <p><strong>URL:</strong> <a href="{tweet_url}">{tweet_url}</a></p>
+      </section>
+    </article>
+  </main>
+</body>
+</html>
+"""
+
+
+def build_index_page() -> str:
+    return """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>X Bookmark Archive</title>
+  <link rel="stylesheet" href="assets/archive.css">
+</head>
+<body>
+  <header class="index-top">
+    <div>
+      <h1>X Bookmark Archive</h1>
+      <p id="summary">Loading records...</p>
+    </div>
+    <input id="search" type="search" placeholder="Search text, author, date, URL, media filename">
+  </header>
+  <main class="index-layout">
+    <aside>
+      <button data-filter="all">All</button>
+      <button data-filter="video">With video</button>
+      <button data-filter="photo">With images</button>
+      <button data-filter="missing">Missing media</button>
+    </aside>
+    <section id="results" class="results"></section>
+  </main>
+  <script src="assets/archive-data.js"></script>
+  <script src="assets/index.js"></script>
+</body>
+</html>
+"""
+
+
+def build_css() -> str:
+    return """*{box-sizing:border-box}body{margin:0;background:#f6f7f8;color:#17202a;font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#0f8fd8;text-decoration:none}.index-top{position:sticky;top:0;z-index:2;display:grid;grid-template-columns:300px 1fr;gap:20px;align-items:center;padding:16px 22px;border-bottom:1px solid #d8dee4;background:rgba(255,255,255,.95);backdrop-filter:blur(12px)}.index-top h1{margin:0;font-size:20px}.index-top p{margin:3px 0 0;color:#536471;font-size:13px}#search{width:100%;padding:11px 12px;border:1px solid #d8dee4;border-radius:7px;font:inherit}.index-layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:20px;max-width:1220px;margin:0 auto;padding:20px 22px}aside{align-self:start;position:sticky;top:86px;display:grid;gap:8px}aside button{border:1px solid #d8dee4;background:#fff;border-radius:7px;padding:10px 12px;text-align:left;font:inherit;cursor:pointer}aside button.active{border-color:#0f8fd8;background:#eef7fd}.result,.tweet-card{background:#fff;border:1px solid #d8dee4;border-radius:8px}.result{display:grid;grid-template-columns:minmax(0,1fr) 150px auto;gap:14px;padding:14px 16px;margin-bottom:12px;align-items:start}.result h2{margin:0 0 4px;font-size:16px}.result p{margin:0 0 8px}.muted,.result-meta{color:#536471;font-size:13px}.badges{display:flex;flex-wrap:wrap;gap:7px}.badge{padding:2px 7px;border-radius:999px;background:#eef7fd;color:#246}.preview{position:relative;display:block;width:150px;aspect-ratio:16/10;border:1px solid #d8dee4;border-radius:7px;overflow:hidden;background:#111827}.preview img,.preview video{display:block;width:100%;height:100%;object-fit:cover}.preview span{position:absolute;left:6px;bottom:6px;padding:2px 7px;border-radius:999px;background:rgba(0,0,0,.68);color:#fff;font-size:12px}.original{white-space:nowrap}.record-top{display:flex;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid #d8dee4;background:#fff}.record-page{max-width:900px;margin:0 auto;padding:22px}.tweet-card{overflow:hidden}.tweet-head{display:grid;grid-template-columns:52px 1fr;gap:12px;padding:18px 20px 8px}.avatar{width:52px;height:52px;border-radius:50%;display:grid;place-items:center;background:#17202a;color:#fff;font-size:24px;font-weight:700}.tweet-head h1{margin:0;font-size:19px}.tweet-head p{margin:3px 0 0;color:#536471}.tweet-text{padding:8px 20px 16px 84px;font-size:18px;white-space:normal}.media-grid{display:grid;gap:12px;padding:0 20px 16px 84px}.media-item{margin:0;border:1px solid #d8dee4;border-radius:8px;overflow:hidden;background:#111827}.media-item img,.media-item video{display:block;width:100%;max-height:720px;object-fit:contain;background:#111827}.media-item figcaption{padding:8px 10px;color:#cbd5e1;font-size:12px}.missing-media{border:1px dashed #d8a31a;background:#fff8db;border-radius:7px;padding:10px;overflow-wrap:anywhere}.metrics{display:flex;flex-wrap:wrap;gap:14px;padding:12px 20px 12px 84px;border-top:1px solid #d8dee4;color:#536471}.metrics span{display:inline-flex;gap:4px}.metrics strong{color:#17202a}.details{padding:12px 20px 18px 84px;border-top:1px solid #d8dee4;color:#536471;font-size:13px;overflow-wrap:anywhere}.details p{margin:4px 0}@media(max-width:760px){.index-top,.index-layout{grid-template-columns:1fr}.index-layout{padding:14px}.record-page{padding:12px}.tweet-text,.media-grid,.metrics,.details{padding-left:20px}.result{grid-template-columns:1fr}.preview{width:100%;max-width:260px}aside{position:static}}"""
+
+
+def build_index_js() -> str:
+    return """let records=window.ARCHIVE_DATA||[];let active='all';const results=document.getElementById('results');const search=document.getElementById('search');const summary=document.getElementById('summary');function matches(r,q){const hay=[r.text,r.screen_name,r.name,r.created_at,r.url,(r.media||[]).map(m=>m.local_name).join(' ')].join(' ').toLowerCase();return hay.includes(q)}function passesFilter(r){if(active==='all')return true;if(active==='video')return r.media.some(m=>m.kind==='video'&&!m.missing);if(active==='photo')return r.media.some(m=>m.kind!=='video'&&!m.missing);if(active==='missing')return r.media.some(m=>m.missing);return true}function preview(r){const m=(r.media||[]).find(x=>!x.missing&&x.index_path);if(!m)return '';if(m.kind==='video')return `<a class="preview" href="${r.file}"><video muted preload="metadata" src="${m.index_path}"></video><span>video</span></a>`;return `<a class="preview" href="${r.file}"><img src="${m.index_path}" alt=""><span>${escapeHtml(m.kind)}</span></a>`}function render(){const q=search.value.trim().toLowerCase();const filtered=records.filter(r=>passesFilter(r)&&matches(r,q)).slice(0,500);summary.textContent=`${records.length.toLocaleString()} records · showing ${filtered.length.toLocaleString()}`;results.innerHTML=filtered.map(r=>`<article class="result"><div><h2><a href="${r.file}">${escapeHtml(r.name||r.screen_name||r.id)}</a></h2><div class="result-meta">@${escapeHtml(r.screen_name||'')} · ${escapeHtml(r.created_at||'')} · ${escapeHtml(r.id)}</div><p>${escapeHtml(r.text||'').slice(0,420)}</p><div class="badges">${r.media.map(m=>`<span class="badge">${escapeHtml(m.kind)}${m.missing?' missing':''}</span>`).join('')}</div></div>${preview(r)}<a class="original" href="${r.url}">Original</a></article>`).join('')}function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',\"'\":'&#39;'}[c]))}document.querySelectorAll('aside button').forEach(btn=>btn.addEventListener('click',()=>{active=btn.dataset.filter;document.querySelectorAll('aside button').forEach(b=>b.classList.toggle('active',b===btn));render()}));search.addEventListener('input',render);document.querySelector('aside button').classList.add('active');render();"""
+
+
+def build_archive(source: Path, media_dir: Path, output_dir: Path, limit: int | None) -> None:
+    records = load_records(source)
+    if limit:
+        records = records[:limit]
+
+    records_dir = output_dir / "records"
+    assets_dir = output_dir / "assets"
+    records_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    (assets_dir / "archive.css").write_text(build_css(), encoding="utf-8")
+    (assets_dir / "index.js").write_text(build_index_js(), encoding="utf-8")
+    (output_dir / "index.html").write_text(build_index_page(), encoding="utf-8")
+
+    index_data = []
+    for record in records:
+        media_items = [
+            resolve_media(item, media_dir, records_dir)
+            for item in (record.get("media") or [])
+        ]
+        filename = record_filename(record)
+        (records_dir / filename).write_text(
+            build_record_page(record, media_items, ".."),
+            encoding="utf-8",
+        )
+        index_data.append(
+            {
+                "id": str(record.get("id") or ""),
+                "created_at": record.get("created_at") or "",
+                "text": record.get("full_text") or "",
+                "screen_name": record.get("screen_name") or "",
+                "name": record.get("name") or "",
+                "url": record.get("url") or "",
+                "file": f"records/{filename}",
+                "media": [
+                    {
+                        **item.__dict__,
+                        "index_path": (
+                            os.path.relpath(media_dir / item.local_name, output_dir)
+                            if item.local_name and not item.missing
+                            else None
+                        ),
+                    }
+                    for item in media_items
+                ],
+                "favorite_count": record.get("favorite_count") or 0,
+                "retweet_count": record.get("retweet_count") or 0,
+                "bookmark_count": record.get("bookmark_count") or 0,
+                "reply_count": record.get("reply_count") or 0,
+                "views_count": record.get("views_count") or 0,
+            }
+        )
+
+    archive_json = json.dumps(index_data, ensure_ascii=False, separators=(",", ":"))
+    (output_dir / "archive-data.json").write_text(archive_json, encoding="utf-8")
+    (assets_dir / "archive-data.js").write_text(
+        f"window.ARCHIVE_DATA={archive_json};\n",
+        encoding="utf-8",
+    )
+    print(f"Built {len(index_data)} records in {output_dir}")
+
+
+def parse_json_field(value: str) -> object:
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def load_records(source: Path) -> list[dict]:
+    suffix = source.suffix.lower()
+    if suffix == ".json":
+        records = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(records, list):
+            raise ValueError("JSON source must contain a list of tweet records.")
+        return records
+
+    if suffix == ".csv":
+        with source.open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.DictReader(handle)
+            records = []
+            for row in reader:
+                record = dict(row)
+                for key in ("media", "quoted_status", "retweeted_status", "metadata", "media_tags"):
+                    parsed = parse_json_field(str(record.get(key) or ""))
+                    record[key] = parsed if parsed is not None else ([] if key in {"media", "media_tags"} else None)
+                for key in (
+                    "favorite_count",
+                    "retweet_count",
+                    "bookmark_count",
+                    "quote_count",
+                    "reply_count",
+                    "views_count",
+                ):
+                    try:
+                        record[key] = int(record.get(key) or 0)
+                    except ValueError:
+                        record[key] = 0
+                records.append(record)
+            return records
+
+    raise ValueError("Use the JSON or CSV export from twitter-web-exporter as the source file.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build a searchable X bookmark archive.")
+    parser.add_argument(
+        "--source",
+        default="/Users/renhongwu/X_archive/twitter-Bookmarks-1780176973447.json",
+        help="Path to exported JSON records.",
+    )
+    parser.add_argument(
+        "--media-dir",
+        default="/Users/renhongwu/X_archive/X_media",
+        help="Path to local media folder.",
+    )
+    parser.add_argument(
+        "--output",
+        default="/Users/renhongwu/X_archive/rebuilt_archive",
+        help="Output folder for generated archive site.",
+    )
+    parser.add_argument("--limit", type=int, help="Build only the first N records.")
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="Delete existing output folder before rebuilding.",
+    )
+    args = parser.parse_args()
+
+    output_dir = Path(args.output).expanduser()
+    if args.clean and output_dir.exists():
+        shutil.rmtree(output_dir)
+    build_archive(
+        Path(args.source).expanduser(),
+        Path(args.media_dir).expanduser(),
+        output_dir,
+        args.limit,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
