@@ -90,6 +90,45 @@ python3 x_archive_builder.py \
   --limit 20
 ```
 
+## Add New Bookmarks Incrementally
+
+If you later run `twitter-web-exporter` again and get a new JSON/CSV file plus
+new media files, you do not need to rebuild everything from scratch.
+
+Use:
+
+```bash
+python3 x_archive_incremental.py \
+  --source "/Users/renhongwu/X_archive/new-twitter-Bookmarks.json" \
+  --media-dir "/Users/renhongwu/X_archive/X_media" \
+  --archive-dir "/Users/renhongwu/X_archive/rebuilt_archive"
+```
+
+The incremental updater:
+
+- reads the new JSON/CSV export
+- checks existing IDs in `rebuilt_archive/archive-data.json`
+- skips records already present
+- creates missing `records/*.html` files
+- refreshes `archive-data.json`
+- refreshes `assets/archive-data.js` so `index.html` can find the new records
+
+By default it backs up the old index data to:
+
+```text
+archive-data.json.bak-before-incremental
+```
+
+To regenerate existing records too:
+
+```bash
+python3 x_archive_incremental.py \
+  --source "/Users/renhongwu/X_archive/new-twitter-Bookmarks.json" \
+  --media-dir "/Users/renhongwu/X_archive/X_media" \
+  --archive-dir "/Users/renhongwu/X_archive/rebuilt_archive" \
+  --replace
+```
+
 ## Build Packages
 
 macOS `.app`:
